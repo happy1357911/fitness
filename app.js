@@ -113,7 +113,7 @@ function home() {
 function thumb(name) {
   const e = data.exercises.find(x => String(x['動作名稱']).trim() === name) || {};
   const u = String(e['圖片網址'] || '');
-  return /^https:\/\//.test(u) ? `<img class="thumb" src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith('🏋️')">` : '🏋️';
+  return /^https:\/\//.test(u) ? `<img class="thumb" src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '🏋️';
 }
 
 function dayList(rows, empty) {
@@ -270,6 +270,8 @@ function demoData() {
   return { exercises: ex, records, at: Date.now(), demo: true };
 }
 
+// 圖片載入失敗就換成圖示（不用 inline onerror，符合 CSP）
+document.addEventListener('error', e => { if (e.target.tagName === 'IMG' && e.target.classList.contains('thumb')) e.target.replaceWith('🏋️'); }, true);
 $('#back').onclick = back;
 $('#settingsBtn').onclick = () => go(settings);
 $('#fab').onclick = () => go(addForm, '');
