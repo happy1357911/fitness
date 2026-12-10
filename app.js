@@ -8,7 +8,23 @@ const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; 
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let cfg = load(LS.cfg, { url: '', token: '', weekGoal: 3, streakGoal: 8, demo: false });
-let data = load(LS.data, { exercises: [], records: [], at: 0 });
+
+// 佇列與快取依「資料來源」分開（審查 P1）：範例模式不會吃掉真的待上傳紀錄；換試算表網址時，原本沒上傳的留在原來的帳本。
+const srcId = u => { let h = 7; for (const c of String(u || '')) h = (h * 31 + c.charCodeAt(0)) | 0; return (h >>> 0).toString(36); };
+const QK = () => LS.queue + '.' + (cfg.demo ? 'demo' : srcId(cfg.url));
+const DK = () => LS.data + '.' + (cfg.demo ? 'demo' : srcId(cfg.url));
+(function migrate() {  // 舊版只有一份佇列／快取：歸給目前設定的試算表
+  if (cfg.demo || !cfg.url) return;
+  for (const [old, k] of [[LS.queue, QK()], [LS.data, DK()]]) {
+    const v = localStorage.getItem(old);
+    if (v === null) continue;
+    if (localStorage.getItem(k) === null) localStorage.setItem(k, v);
+    localStorage.removeItem(old);
+  }
+})();
+let flushing = false;
+
+let data = load(DK(), { exercises: [], records: [], at: 0 });
 let stack = [];
 
 // ---------- 日期工具 ----------
@@ -24,7 +40,7 @@ const shortDate = s => { const [, m, d] = s.split('-'); return `${+m}/${+d}`; };
 
 // ---------- 資料整理 ----------
 function recs() {
-  const q = load(LS.queue, []).map(r => ({ ...r, pending: true }));
+  const q = load(QK(), []).map(r => ({ ...r, pending: true }));
   return data.records.map(r => ({
     date: normDate(r['日期']), name: String(r['動作名稱'] || '').trim(),
     weight: parseFloat(r['重量(kg)']) || 0, sets: parseFloat(r['組數']) || 0, reps: parseFloat(r['次數']) || 0, note: String(r['備註'] || ''),
@@ -84,7 +100,7 @@ function home() {
     return;
   }
   const s = summary();
-  const q = load(LS.queue, []).length;
+  const q = load(QK(), []).length;
   const exNames = [...new Set(data.exercises.map(e => String(e['動作名稱'] || '').trim()).filter(Boolean))];
   const lastOf = n => s.all.find(r => r.name === n);
   exNames.sort((a, b) => ((lastOf(b) || {}).date || '').localeCompare((lastOf(a) || {}).date || ''));
@@ -185,7 +201,7 @@ function addForm(name) {
     ev.preventDefault();
     const f = Object.fromEntries(new FormData(ev.target));
     const rec = { name: f.name, date: f.date, weight: +f.weight, sets: +f.sets, reps: +f.reps, note: f.note.trim(), qid: Date.now() + Math.random() };
-    const q = load(LS.queue, []); q.push(rec); save(LS.queue, q);
+    const q = load(QK(), []); q.push(rec); save(QK(), q);
     toast('已儲存');
     stack = []; go(home);
     await flush();
@@ -208,40 +224,50 @@ function settings() {
     const f = Object.fromEntries(new FormData(ev.target));
     const url = f.url.trim();
     if (url && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) return toast('網址格式不對，要是 script.google.com/macros/s/…/exec');
+    const oldQ = load(QK(), []).length;
     cfg = { ...cfg, url, token: f.token.trim(), weekGoal: +f.weekGoal || 3, streakGoal: +f.streakGoal || 8 };
     if (url && cfg.token) cfg.demo = false;
+    data = load(DK(), { exercises: [], records: [], at: 0 });
+    if (oldQ && load(QK(), []).length === 0) toast(`原本的試算表還有 ${oldQ} 筆沒上傳，改回原網址就會補傳`);
     save(LS.cfg, cfg); stack = []; refresh();
   };
-  $('#demoOff').onclick = () => { cfg.demo = !cfg.demo; save(LS.cfg, cfg); stack = []; refresh(); };
+  $('#demoOff').onclick = () => { cfg.demo = !cfg.demo; save(LS.cfg, cfg); data = load(DK(), { exercises: [], records: [], at: 0 }); stack = []; refresh(); };
 }
 
 // ---------- 連線 ----------
-async function api(body) {
-  const r = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...body, token: cfg.token }) });
+async function api(body, t = cfg) {  // t：指定送到哪個試算表（補傳時固定用開始那一刻的設定）
+  const r = await fetch(t.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...body, token: t.token }) });
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || 'error');
   return j;
 }
 
 async function flush() {
-  if (cfg.demo || !cfg.url) {
-    if (cfg.demo) { // 範例模式：直接寫進本機資料
-      const q = load(LS.queue, []);
+  if (flushing) return;
+  flushing = true;
+  try { await flush_(); } finally { flushing = false; }
+}
+
+async function flush_() {
+  const qk = QK(), dk = DK(), tgt = { url: cfg.url, token: cfg.token }, demo = cfg.demo;
+  if (demo || !tgt.url) {
+    if (demo) { // 範例模式：直接寫進本機資料
+      const q = load(qk, []);
       q.forEach(r => data.records.push({ '日期': r.date, '動作名稱': r.name, '重量(kg)': r.weight, '組數': r.sets, '次數': r.reps, '備註': r.note }));
-      save(LS.queue, []); save(LS.data, data); rerender();
+      save(qk, []); save(dk, data); rerender();
     }
     return;
   }
-  let q = load(LS.queue, []);
+  let q = load(qk, []);
   for (const rec of q) {
-    try { await api({ action: 'add', record: rec }); } catch (e) {
+    try { await api({ action: 'add', record: rec, rid: 'q' + String(rec.qid).replace(/[^\d]/g, '') }, tgt); } catch (e) {
       if (e.message === 'unauthorized') toast('通行碼不對，請到設定檢查');
-      else if (e.message === 'invalid') { save(LS.queue, load(LS.queue, []).filter(x => x.qid !== rec.qid)); toast('有一筆資料格式不對，已略過'); continue; }
+      else if (e.message === 'invalid') { save(qk, load(qk, []).filter(x => x.qid !== rec.qid)); toast('有一筆資料格式不對，已略過'); continue; }
       return;
     }
-    save(LS.queue, load(LS.queue, []).filter(x => x.qid !== rec.qid));
+    save(qk, load(qk, []).filter(x => x.qid !== rec.qid));
   }
-  await refresh(true);
+  if (QK() === qk) await refresh(true);  // 設定沒換才重新整理畫面
 }
 
 async function refresh(quiet) {
@@ -249,10 +275,12 @@ async function refresh(quiet) {
   if (data.demo) data = { exercises: [], records: [], at: 0 };
   rerender();
   if (!cfg.url || !cfg.token) return;
+  const rk = DK(), rt = { url: cfg.url, token: cfg.token };  // 這次更新固定用開始時的帳本
   try {
-    const j = await api({ action: 'data' });
+    const j = await api({ action: 'data' }, rt);
+    if (DK() !== rk) return;  // 等待期間換了帳本：丟掉這次結果
     data = { exercises: j.exercises, records: j.records, at: Date.now() };
-    save(LS.data, data); rerender();
+    save(rk, data); rerender();
     if (!quiet) toast('已更新');
   } catch (e) { toast(e.message === 'unauthorized' ? '通行碼不對，請到設定檢查' : '連不上，先顯示上次的資料'); }
 }
